@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import threading
 
 import numpy as np
 import argparse
@@ -20,6 +21,8 @@ class LocoManipPolicy(DecLocomotionPolicy):
     def __init__(
         self, config, model_path, rl_rate=50, policy_action_scale=0.25
     ):
+        self._mode_lock = threading.Lock()
+        self._start_pending = False
         super().__init__(config, model_path, rl_rate, policy_action_scale)
 
         self.ref_upper_dof_pos = np.zeros((1, self.num_upper_dofs))
@@ -96,6 +99,34 @@ class LocoManipPolicy(DecLocomotionPolicy):
 
         return scaled_policy_action
 
+    def _handle_start_policy(self):
+        # Defer enabling gains and policy targets until this request is checked.
+        with self._mode_lock:
+            if self.get_ready_state or not self.use_policy_action:
+                self._start_pending = True
+
+    def _handle_stop_policy(self):
+        with self._mode_lock:
+            self._start_pending = False
+            super()._handle_stop_policy()
+
+    def _handle_init_state(self):
+        with self._mode_lock:
+            self._start_pending = False
+            super()._handle_init_state()
+
+    def _check_start(self, scaled_action):
+        with self._mode_lock:
+            if not self._start_pending:
+                return
+            self._start_pending = False
+            action = self.last_policy_action
+            if (not np.isfinite(action).all() or np.any(np.abs(action) >= 100)
+                    or not np.isfinite(scaled_action + self.default_dof_angles).all()):
+                self.logger.warning("Policy start rejected: saturated or non-finite output")
+                return
+            super()._handle_start_policy()
+
     def policy_action(self):
         cmd_q = np.zeros(self.num_dofs)
         cmd_dq = np.zeros(self.num_dofs)
@@ -122,6 +153,7 @@ class LocoManipPolicy(DecLocomotionPolicy):
 
         # Get policy action
         scaled_policy_action = self.rl_inference(robot_state_data)
+        self._check_start(scaled_policy_action)
         if self.get_ready_state:
             # 1. Set to Default Joint Position: interpolate from current dof_pos to default angles
             q_target = self.get_init_target(robot_state_data)
